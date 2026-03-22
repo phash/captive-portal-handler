@@ -1,0 +1,148 @@
+#!/bin/bash
+# NetworkManager dispatcher script: Captive Portal Handler
+#
+# When connecting to an untrusted WiFi network, this script:
+# 1. Temporarily disables WireGuard and Docker (they block portal detection)
+# 2. Opens a browser when a captive portal is detected
+# 3. Restores everything once full connectivity is established
+#
+# Install: sudo cp 90-captive-portal /etc/NetworkManager/dispatcher.d/
+#          sudo chmod 755 /etc/NetworkManager/dispatcher.d/90-captive-portal
+
+IFACE="$1"
+ACTION="$2"
+
+# --- Configuration ---
+TRUSTED_SSIDS=("patito")
+STATE_DIR="/run/captive-portal"
+STATE_FILE="$STATE_DIR/state"
+PORTAL_URL="http://neverssl.com"
+LOG_TAG="captive-portal"
+# --- End Configuration ---
+
+[[ "$IFACE" != wlan* ]] && exit 0
+
+log() {
+    logger -t "$LOG_TAG" "$*"
+}
+
+get_ssid() {
+    nmcli -t -f active,ssid dev wifi 2>/dev/null | grep '^yes:' | cut -d: -f2-
+}
+
+is_trusted() {
+    local ssid
+    ssid=$(get_ssid)
+    for trusted in "${TRUSTED_SSIDS[@]}"; do
+        [[ "$ssid" == "$trusted" ]] && return 0
+    done
+    return 1
+}
+
+save_state() {
+    mkdir -p "$STATE_DIR"
+    : > "$STATE_FILE"
+
+    if nmcli -t -f GENERAL.STATE con show wg_config 2>/dev/null | grep -q aktiviert; then
+        echo "wireguard" >> "$STATE_FILE"
+    fi
+
+    if systemctl is-active --quiet docker; then
+        echo "docker" >> "$STATE_FILE"
+    fi
+}
+
+disable_services() {
+    if grep -q "wireguard" "$STATE_FILE" 2>/dev/null; then
+        log "Disabling WireGuard for captive portal detection"
+        nmcli con down wg_config 2>/dev/null
+    fi
+
+    if grep -q "docker" "$STATE_FILE" 2>/dev/null; then
+        log "Stopping Docker for captive portal detection"
+        systemctl stop docker.socket docker 2>/dev/null
+    fi
+}
+
+restore_services() {
+    [[ -f "$STATE_FILE" ]] || return
+
+    if grep -q "wireguard" "$STATE_FILE" 2>/dev/null; then
+        log "Restoring WireGuard"
+        nmcli con up wg_config 2>/dev/null
+    fi
+
+    if grep -q "docker" "$STATE_FILE" 2>/dev/null; then
+        log "Restoring Docker"
+        systemctl start docker 2>/dev/null
+    fi
+
+    rm -f "$STATE_FILE"
+    log "All services restored"
+}
+
+open_portal_browser() {
+    local user uid
+    user=$(loginctl list-sessions --no-legend | awk '{print $3}' | head -1)
+    [[ -z "$user" ]] && return
+
+    uid=$(id -u "$user" 2>/dev/null)
+    [[ -z "$uid" ]] && return
+
+    log "Opening captive portal browser for user $user"
+
+    # Send desktop notification
+    sudo -u "$user" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+        notify-send -u critical "Captive Portal" \
+        "Ein Captive Portal wurde erkannt. Browser wird geöffnet..." 2>/dev/null
+
+    # Open browser on Wayland (KDE Plasma)
+    sudo -u "$user" \
+        XDG_RUNTIME_DIR="/run/user/${uid}" \
+        WAYLAND_DISPLAY=wayland-0 \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+        xdg-open "$PORTAL_URL" 2>/dev/null &
+}
+
+case "$ACTION" in
+    up)
+        if is_trusted; then
+            log "Trusted network '$(get_ssid)' — skipping captive portal handling"
+            exit 0
+        fi
+
+        log "Untrusted WiFi '$(get_ssid)' detected — preparing for captive portal"
+        save_state
+        disable_services
+        ;;
+
+    connectivity-change)
+        case "$CONNECTIVITY_STATE" in
+            PORTAL)
+                log "Captive portal detected!"
+                # Ensure services are down (in case we missed the 'up' event)
+                if [[ ! -f "$STATE_FILE" ]]; then
+                    save_state
+                    disable_services
+                fi
+                open_portal_browser
+                ;;
+            FULL)
+                if [[ -f "$STATE_FILE" ]]; then
+                    log "Full connectivity restored"
+                    restore_services
+                fi
+                ;;
+        esac
+        ;;
+
+    down)
+        if [[ -f "$STATE_FILE" ]]; then
+            log "WiFi disconnected — restoring services"
+            restore_services
+        fi
+        ;;
+esac
+
+exit 0
